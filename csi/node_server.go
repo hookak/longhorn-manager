@@ -882,6 +882,12 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 	// optionally try to retrieve the volume and check if it's an RWX volume
 	volume, _ := ns.apiClient.Volume.ById(volumeID)
 
+	// Skip shared RWX volumes: checking the mount point can hang when the NFS server is unreachable.
+	isFilesystemStaged := false
+	if !requiresSharedAccess(volume, nil) || volume.Migratable {
+		isFilesystemStaged, _ = mounter.IsMountPoint(stagingTargetPath)
+	}
+
 	// NodeStageVolume mounts a regular RWX volume in the host mount namespace (see getMounter), so the host's mount
 	// adds an entry to the host's /run/mount/utab. Unmount it in the host mount namespace first to remove that entry.
 	// The unmount below is the fallback.
@@ -904,9 +910,17 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
 		}
 	}
 
-	// CO owns the staging_path so we only unmount but not remove the path
 	if err := unmount(stagingTargetPath, mounter); err != nil {
 		return nil, status.Error(codes.Internal, errors.Wrapf(err, "failed to unmount volume %s mount point %v", volumeID, stagingTargetPath).Error())
+	}
+
+	// Pods that mount the host's /var or / without mount propagation keep a copy of this mount, which keeps the
+	// device in use. Removing the directory drops those copies. Keep it for block volumes: the kubelet skips
+	// NodeUnstageVolume on retry when it is missing.
+	if isFilesystemStaged {
+		if err := os.Remove(stagingTargetPath); err != nil && !os.IsNotExist(err) {
+			log.WithError(err).Warnf("Failed to remove staging path %v of volume %v", stagingTargetPath, volumeID)
+		}
 	}
 
 	// For block mode we use the staging path as parent, so we have to do additional cleanup of the subfolder/files
